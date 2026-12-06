@@ -1,7 +1,6 @@
 <!-- 2023-10-26 - jk test -->
-<script src="https://unpkg.com/@joergdietrich/leaflet.terminator@1.0.0/L.Terminator.js"></script>
-<script src="https://api.tiles.mapbox.com/mapbox.js/plugins/leaflet-omnivore/v0.3.1/leaflet-omnivore.min.js"></script>
-<script src="https://unpkg.com/ionicons@4.3.0/dist/ionicons.js"></script>
+<!-- L.Terminator is loaded from the local copy; omnivore and ionicons were unused and are no longer loaded; .geojson overlays load on first use -->
+<script src="L.Terminator.js"></script>
 <script src="icons/leaflet.awesome-markers.js"></script>
 <script type="text/javascript">
 
@@ -52,6 +51,55 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                     var THUNDERFORESTKEY = `##THUNDERFORESTKEY##`; // replace ##THUNDERFORESTKEY##  with your key and KEEP the ` `
                     var STADIAKEY        = `##STADIAKEY##`;        // replace ##STADIAKEY##  with your key and KEEP the ` `
 
+                    // Overlay data files (in webfiles). Each one defines a global variable, and is
+                    // only downloaded the first time its layer is switched on.
+                    var overlayFiles =
+                    {
+                        navaids          : { file: `Navaids.geojson`,      variable: `Navaids`     },
+                        tfrs             : { file: `tfrs.geojson`,         variable: `tfrs`        },
+                        civilAirfields   : { file: `airports.geojson`,     variable: `airports`    },
+                        militaryAirfields: { file: `milairports.geojson`,  variable: `milairport`  },
+                        heliports        : { file: `civheliports.geojson`, variable: `civheliport` },
+                        gliders          : { file: `gliders.geojson`,      variable: `gliders`     }
+                    };
+
+                    // Create an empty GeoJSON layer that loads its data file when first added to the map.
+                    // Pass clusterOptions to group the markers into numbered clusters when zoomed out
+                    // (uses the Leaflet.markercluster plugin that VRS already loads).
+                    function lazyGeoJson(source, options, clusterOptions)
+                    {
+                        options = options || {};
+                        var attribution = (source.file !== `tfrs.geojson`) ? `Data: <a href="https://www.openaip.net">OpenAIP</a> (CC BY-NC 4.0)` : undefined;
+                        if (!options.attribution && attribution) options.attribution = attribution;
+                        var geoJson = L.geoJson(null, options);
+                        var layer   = geoJson;
+                        if (clusterOptions && L.markerClusterGroup)
+                        {
+                            layer = L.markerClusterGroup(Object.assign({ attribution: attribution }, clusterOptions));
+                        }
+                        var loading = false;
+                        layer.on(`add`, function()
+                        {
+                            if (loading) return;
+                            loading = true;
+                            var script = document.createElement(`script`);
+                            script.src = source.file;
+                            script.onload = function()
+                            {
+                                if (!window[source.variable]) return;
+                                geoJson.addData(window[source.variable]);
+                                if (layer !== geoJson) layer.addLayers(geoJson.getLayers());
+                            };
+                            script.onerror = function()
+                            {
+                                loading = false;
+                                console.error(`Could not load ${source.file}`);
+                            };
+                            document.head.appendChild(script);
+                        });
+                        return layer;
+                    }
+
                     // Add TACAN, VOR and NDB icons
                     var vorIcon = L.icon
                     ({
@@ -62,17 +110,27 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                     });
 
                     // Add navaids from GeoJSON file
-                    var ukNavaidsGeoJSON = L.geoJson(Navaids,
+                    // OpenAIP navaid type codes and frequency units (1 = kHz, 2 = MHz)
+                    var NAVAID_TYPES = [`DME`, `TACAN`, `NDB`, `VOR`, `VOR-DME`, `VORTAC`, `DVOR`, `DVOR-DME`, `DVORTAC`];
+                    function navaidTypeName(type)
+                    {
+                        return NAVAID_TYPES[type] || type;
+                    }
+                    function frequencyText(frequency)
+                    {
+                        if (!frequency) return ``;
+                        return `${frequency.value} ${frequency.unit === 1 ? `kHz` : `MHz`}`;
+                    }
+
+                    var tacanVOR = lazyGeoJson(overlayFiles.navaids,
                     {
                         onEachFeature: function(feature, layer)
                         {
                             layer.setIcon(vorIcon);
 
-                            layer.bindPopup(`<table><tr><th>Name</th><th>${feature.properties.name}</th></tr><tr><td><span style="font-weight:bold">ID</span></td><td>${feature.properties.identifier}</td></tr><tr><td><span style="font-weight:bold">Type</span></td><td>${feature.properties.type}</td></tr><tr><td><span style="font-weight:bold">Frequency</span></td><td>${feature.properties.frequency.value} MHz</td></tr></table>`);
+                            layer.bindPopup(`<table><tr><th>Name</th><th>${feature.properties.name}</th></tr><tr><td><span style="font-weight:bold">ID</span></td><td>${feature.properties.identifier}</td></tr><tr><td><span style="font-weight:bold">Type</span></td><td>${navaidTypeName(feature.properties.type)}</td></tr><tr><td><span style="font-weight:bold">Frequency</span></td><td>${frequencyText(feature.properties.frequency)}</td></tr></table>`);
                         }
                     });
-
-                       var tacanVOR = L.layerGroup([ukNavaidsGeoJSON]);
 
                     // Add marker icons
                     var civIcon = L.AwesomeMarkers.icon
@@ -172,23 +230,35 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                         {
                             popupcontent += `<tr><td><span style="font-weight:bold">ICAO:</span></td><td>${feature.properties.icaoCode}</td></tr>`;
                         }
+                        // Otherwise show the local (FAA / Transport Canada) identifier, if there is one
+                        else if (feature.properties.altIdentifier != undefined)
+                        {
+                            popupcontent += `<tr><td><span style="font-weight:bold">ID:</span></td><td>${feature.properties.altIdentifier}</td></tr>`;
+                        }
 
                         // Show Runways If Available
                         if (feature.properties.runways != undefined)
                         {
                             // Runway Rows
                             popupcontent += `<tr><td><b>Runways:</b></td><td>`;
-                            for (i = 0; i < feature.properties.runways.length; ++i)
+                            for (let i = 0; i < feature.properties.runways.length; ++i)
                             {
                                 popupcontent += `<span>${feature.properties.runways[i].designator}&nbsp;</span>`;
                             }
+                            popupcontent += `</td></tr>`;
                         }
 
-                        // Set METAR & Charts If ICAO Code Is Available
+                        // Set METAR If ICAO Code Is Available
                         if (feature.properties.icaoCode != undefined)
                         {
                             popupcontent += `<tr><td><b>Airport METAR:</b></td><td><a href="https://e6bx.com/weather/${feature.properties.icaoCode}/?showDecoded=1&focuspoint=metardecoder" target=_blank>View</a></td></tr>`;
-                            popupcontent += `<tr><td><b>Airport Chart:</b></td><td><a href="https://skyvector.com/airport/${feature.properties.icaoCode}" target=_blank>SkyVector</a> /\ <a href="https://ourairports.com/airports/${feature.properties.icaoCode}" target=_blank>OurAirports</a></td></tr>`;
+                        }
+
+                        // Charts by ICAO code, or by local identifier when there is no ICAO code
+                        var chartId = feature.properties.icaoCode || feature.properties.altIdentifier;
+                        if (chartId != undefined)
+                        {
+                            popupcontent += `<tr><td><b>Airport Chart:</b></td><td><a href="https://skyvector.com/airport/${chartId}" target=_blank>SkyVector</a> /\ <a href="https://ourairports.com/airports/${chartId}" target=_blank>OurAirports</a></td></tr>`;
                         }
 
                         // Set Location
@@ -205,9 +275,9 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
 
                             // Frequency Rows
                             popupcontent += `<tr><th><u>Frequencies</u></th></tr>`;
-                            for (i = 0; i < feature.properties.frequencies.length; i = i + 1)
+                            for (let i = 0; i < feature.properties.frequencies.length; i = i + 1)
                             {
-                                popupcontent += `<tr><td><span>${feature.properties.frequencies[i].name}: </span></td><td>${feature.properties.frequencies[i].value} MHz</td></tr>`;
+                                popupcontent += `<tr><td><span>${feature.properties.frequencies[i].name || `Frequency`}: </span></td><td>${frequencyText(feature.properties.frequencies[i])}</td></tr>`;
                             }
                         }
 
@@ -256,28 +326,35 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                         "color"   : `#df2230`,
                         "opacity" : 0.8
                     };
-                    var tfrsgroup = L.geoJson(tfrs,
+                    var tfrsgroup = lazyGeoJson(overlayFiles.tfrs,
                     {
                         onEachFeature: onEachFeatureTFR,
                         style: tfrStyle
                     });
 
-                    var civilAirfields = L.geoJson(airports,
+                    var civilAirfields = lazyGeoJson(overlayFiles.civilAirfields,
                     {
                         onEachFeature: onEachFeatureCiv
                     });
 
-                    var milAirfields = L.geoJson(milairport,
+                    var milAirfields = lazyGeoJson(overlayFiles.militaryAirfields,
                     {
                         onEachFeature: onEachFeatureMilUK
                     });
 
-                    var civilHeliports = L.geoJson(civheliport,
+                    var civilHeliports = lazyGeoJson(overlayFiles.heliports,
                     {
                         onEachFeature: onEachFeatureCivHeli
+                    },
+                    {
+                        // Group heliports into clusters until zoomed in to about county level (keeps large data sets readable)
+                        disableClusteringAtZoom: 11,
+                        maxClusterRadius: 60,
+                        showCoverageOnHover: false,
+                        spiderfyOnMaxZoom: false
                     });
 
-                    var gliderSites = L.geoJson(gliders,
+                    var gliderSites = lazyGeoJson(overlayFiles.gliders,
                     {
                         onEachFeature: onEachFeatureGlid
                     });
@@ -561,7 +638,8 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                     var aaraGroup = L.layerGroup([aara1, aara2, aara3, aara4, aara5, aara6, aara7, aara8, aara9, aara10E, aara10W, aara11, aara12, aara13, aara14]);
 
                     // Add Open AIP airspace mapping v2
-                    var openAIPairspacev2 = L.tileLayer(`https://{s}.api.tiles.openaip.net/api/data/openaip/{z}/{x}/{y}.png?apiKey=${OPENAIPKEY}`, {
+                    // 2026-12-03: OpenAIP no longer answers on the a./b./c. tile subdomains, only on api.tiles.openaip.net
+                    var openAIPairspacev2 = L.tileLayer(`https://api.tiles.openaip.net/api/data/openaip/{z}/{x}/{y}.png?apiKey=${OPENAIPKEY}`, {
                     // var openAIPairspacev2 = L.tileLayer(`/mapproxy/tiles/openaip/openaip_grid/{z}/{x}/{y}.png`, {   // using own local mapproxy. comment out the above line and uncomment this one
                         opacity: 0.7,
                         maxZoom: 19,
@@ -596,7 +674,7 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                     var OpenRailwayMap = L.tileLayer.colorFilter(`https://{s}.tiles.openrailwaymap.org/standard/{z}/{x}/{y}.png`, {
                     // var OpenRailwayMap = L.tileLayer.colorFilter(`/mapproxy/tiles/openrailway/openrailway_grid/{z}/{x}/{y}.png`, { // using own local mapproxy. comment out the above line and uncomment this one
                         opacity: 0.6,
-                        minzoon: 12,
+                        minZoom: 12,
                         maxZoom: 19,
                         attribution: `Map data: &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors | Map style: &copy; <a href="https://www.OpenRailwayMap.org">OpenRailwayMap</a> (<a href="https://creativecommons.org/licenses/by-sa/3.0/">CC-BY-SA</a>)`,
                         id: `OpenTRAIN`,
@@ -608,9 +686,10 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                     var dayNight = L.terminator();
                     setInterval(function()
                     {
-                        dayNight.setTime();
+                        if (map.hasLayer(dayNight)) dayNight.setTime();     // only redraw while it is switched on
                     }
                     , 5000); // Every 5sec
+                    dayNight.on(`add`, function() { dayNight.setTime(); }); // bring it up to date when switched on
 
                     //Some base layer fun??
                     let osm50CentBright =
@@ -673,7 +752,6 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                     {
                         attribution: '&copy; <a href="https://stadiamaps.com/" target="_blank">Stadia Maps</a> &copy; <a href="https://stamen.com/" target="_blank">Stamen Design</a> &copy; <a href="https://openmaptiles.org/" target="_blank">OpenMapTiles</a> &copy; <a href="https://www.openstreetmap.org/about" target="_blank">OpenStreetMap</a> contributors',
                         subdomains: `abcd`,
-                        filter: osm50CentBright,
                         minZoom: 0,
                         maxZoom: 20,
                         ext: `png`
@@ -699,7 +777,15 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                     }
                     catch (e) {}
 
-                    // Set Default Map
+                    // A key still holding its ##NAME## placeholder (or empty) is not set
+                    function keyIsSet(key)
+                    {
+                        return key !== `` && !/^##\w+##$/.test(key);
+                    }
+                    var hasStadiaKey        = keyIsSet(STADIAKEY);
+                    var hasThunderforestKey = keyIsSet(THUNDERFORESTKEY);
+
+                    // Set Default Map (falls back to OSM if the chosen map needs a key that is not set)
                     switch(config[`defaultMap`])
                     {
                         default:
@@ -707,10 +793,10 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                         case 2: osmDarkMap             .addTo(map); break; // OpenStreetMap Dark
                         case 3: topoMap                .addTo(map); break; // OpenTopoMap
                         case 4: watercolorMap          .addTo(map); break; // WaterColour
-                        case 5: CartoDB_DarkMatter     .addTo(map); break; // CaTerrainoDark
-                        case 6: Stamen_Terrain         .addTo(map); break; // Terrain
+                        case 5: CartoDB_DarkMatter     .addTo(map); break; // CartoDark
+                        case 6: (hasStadiaKey        ? Stamen_Terrain          : osm50).addTo(map); break; // Terrain
                         case 7: Esri_WorldImagery      .addTo(map); break; // Satellite
-                        case 8: thunderforrestSpinalMap.addTo(map); break; // Spinal
+                        case 8: (hasThunderforestKey ? thunderforrestSpinalMap : osm50).addTo(map); break; // Spinal
                     }
 
                     // Enable Layers
@@ -733,10 +819,11 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                         "Topo"        : topoMap,
                         "WaterColour" : watercolorMap,
                         "CartoDark"   : CartoDB_DarkMatter,
-                        "Terrain"     : Stamen_Terrain,
-                        "Satellite"   : Esri_WorldImagery,
-                        "Spinal Map"  : thunderforrestSpinalMap
-                    }
+                        "Satellite"   : Esri_WorldImagery
+                    };
+                    // Maps that need an API key only appear in the menu once their key is filled in
+                    if (hasStadiaKey)        baseLayers["Terrain"]    = Stamen_Terrain;
+                    if (hasThunderforestKey) baseLayers["Spinal Map"] = thunderforrestSpinalMap;
                     var groupedOverlays =
                     {
                         "Global Airspace":
@@ -793,25 +880,25 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                             attribution: `&copy; OpenWeather`
                         });
 
+                        // Add OpenWeather Clouds (RainViewer no longer offers satellite infrared)
+                        var cloud = L.tileLayer(`https://tile.openweathermap.org/map/clouds_new/{z}/{x}/{y}.png?appid=${OPENWXAPIKEY}`,
+                        {
+                            opacity: 0.6,
+                            attribution: `&copy; OpenWeather`
+                        });
+
                         // Enable Layers
                         if (config[`temps`   ]) temp    .addTo(map);
                         if (config[`wind`    ]) wind    .addTo(map);
                         if (config[`pressure`]) pressure.addTo(map);
+                        if (config[`clouds`  ]) cloud   .addTo(map);
 
                         // Add Layers To Global Weather
                         layerControl.addOverlay(temp    , "Temperature"       , "Global Weather");
                         layerControl.addOverlay(wind    , "Wind"              , "Global Weather");
                         layerControl.addOverlay(pressure, "Air pressure (QNH)", "Global Weather");
+                        layerControl.addOverlay(cloud   , "Cloud"             , "Global Weather");
                     }
-
-                    // Rainviewer Cloud
-                    var cloud = L.tileLayer(``,
-                    {
-                        opacity: 0.6,
-                        maxNativeZoom: 7,
-                        maxZoom: 14,
-                        attribution: `&copy; <a href="https://www.rainviewer.com/">RainViewer</a>`
-                    });
 
                     // Rainviewer Rain
                     var rain = L.tileLayer(``,
@@ -829,19 +916,6 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
                             .then(r => r.json())
                             .then(oData => {
                                 const host = oData?.host;
-
-                                // ---- CLOUD (Satellite infrared) ----
-                                let lastInfra = null;
-                                if (oData?.satellite?.infrared?.length > 0) {
-                                    lastInfra = oData.satellite.infrared[oData.satellite.infrared.length - 1];
-                                }
-
-                                if (host && lastInfra?.path) {
-                                    cloud.setUrl(`${host}${lastInfra.path}/512/{z}/{x}/{y}/0/0_0.png`);
-                                } else {
-                                    console.warn("RainViewer: No infrared satellite frames available.");
-                                    cloud.setUrl(""); // hide layer when data unavailable
-                                }
 
                                 // ---- RAIN (Radar) ----
                                 let lastRadar = null;
@@ -863,10 +937,8 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
 
                                   // ---- Initial setup ----
                                   if (init) {
-                                      if (config["clouds"]) cloud.addTo(map);
                                       if (config["rain"]) rain.addTo(map);
 
-                                      layerControl.addOverlay(cloud, "Cloud", "Global Weather");
                                       layerControl.addOverlay(rain, "Rain", "Global Weather");
 
                                       setInterval(UpdateRainviewerTiles, 119000);
@@ -884,4 +956,3 @@ if(VRS && VRS.globalDispatch && VRS.serverConfig)
     });
 }
 </script>
- 
